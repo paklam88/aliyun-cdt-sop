@@ -78,6 +78,48 @@ class ProvisionSafetyTests(unittest.TestCase):
         self.assertEqual([item[0] for item in calls], ["RunInstances"])
         self.assertNotEqual(calls[0][1]["SpotInterruptionBehavior"], "Terminate")
 
+    def test_eip_rebinds_only_after_old_instance_is_absent(self):
+        state = {"eip_id": "eip-test", "eip_ip": "203.0.113.5"}
+        calls = []
+
+        def fake_vpc(client, action, **kwargs):
+            calls.append(action)
+            if action == "DescribeEipAddresses":
+                return {"EipAddresses": {"EipAddress": [{
+                    "Status": "InUse", "InstanceId": "i-old",
+                }]}}
+            return {}
+
+        with patch.object(provision, "vpc", side_effect=fake_vpc), \
+             patch.object(provision, "instance_info", return_value=None), \
+             patch.object(provision, "wait"):
+            result = provision.ensure_eip(
+                object(), "cn-hongkong", state, "account-main", "i-new"
+            )
+        self.assertEqual(result, ("eip-test", "203.0.113.5"))
+        self.assertIn("UnassociateEipAddress", calls)
+        self.assertIn("AssociateEipAddress", calls)
+
+    def test_eip_is_not_stolen_from_existing_old_instance(self):
+        state = {"eip_id": "eip-test", "eip_ip": "203.0.113.5"}
+        calls = []
+
+        def fake_vpc(client, action, **kwargs):
+            calls.append(action)
+            if action == "DescribeEipAddresses":
+                return {"EipAddresses": {"EipAddress": [{
+                    "Status": "InUse", "InstanceId": "i-old",
+                }]}}
+            return {}
+
+        with patch.object(provision, "vpc", side_effect=fake_vpc), \
+             patch.object(provision, "instance_info", return_value={"InstanceId": "i-old"}):
+            with self.assertRaises(SystemExit):
+                provision.ensure_eip(
+                    object(), "cn-hongkong", state, "account-main", "i-new"
+                )
+        self.assertNotIn("UnassociateEipAddress", calls)
+
 
 if __name__ == "__main__":
     unittest.main()
