@@ -173,6 +173,11 @@ def stop_charging(client, region, instance_id, dry_run=False, reason="threshold"
 
 
 def recreate_missing_instance(acc, client, region, dry_run=False):
+    if acc.get("instances"):
+        raise RuntimeError(
+            "auto_recreate_missing currently supports the single state-managed cdt-hk instance only; "
+            "explicit multi-instance config requires manual provisioning"
+        )
     state = load_state(acc)
     required = ("zone", "instance_type", "image", "disk", "sg_id", "keypair")
     missing = [name for name in required if not state.get(name)]
@@ -210,6 +215,13 @@ def recreate_missing_instance(acc, client, region, dry_run=False):
 
 def start_instance(client, region, instance_id, dry_run=False, acc=None, defaults=None):
     info = describe_instance(client, region, instance_id)
+    if info and defaults and defaults.get("auto_recreate_missing") and acc and not dry_run:
+        eip_ip = info.get("EipAddress", {}).get("IpAddress")
+        state = load_state(acc)
+        if state.get("eip_id") and not eip_ip:
+            import provision as P
+            P.ensure_eip(client, region, state, acc["key"], instance_id)
+            info = describe_instance(client, region, instance_id) or info
     if not info:
         if defaults and defaults.get("auto_recreate_missing") and acc:
             LOG.warning("%s: ECS instance missing; auto_recreate_missing is enabled", instance_id)
