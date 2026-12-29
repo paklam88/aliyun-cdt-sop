@@ -40,10 +40,12 @@ def file_hash(path, algo):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--local-dir", required=True, help="本地已下载好的镜像目录（用于取哈希）")
+    ap.add_argument("--local-dir", default=None, help="本地已下载好的镜像目录（用于取哈希）")
     ap.add_argument("--keep", action="store_true", help="完成后不释放临时实例")
     ap.add_argument("--cleanup", action="store_true", help="只释放 state 里记录的临时实例")
     args = ap.parse_args()
+    if not args.cleanup and not args.local_dir:
+        ap.error("--local-dir is required unless --cleanup is specified")
 
     defaults, accounts = load_config()
     key, acc = next(iter(accounts.items()))
