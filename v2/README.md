@@ -1,43 +1,66 @@
 # CDT Controller V2 — fail-safe branch
 
-This is a conservative controller for the existing Alibaba Cloud CDT/ECS SOP.
+V2 is an isolated controller and provisioning hardening layer for the original
+Alibaba Cloud CDT/ECS SOP. It is not a guarantee of a hard traffic cap: CDT
+statistics are billing telemetry, not a network traffic shaper.
 
-## What changed
+## Safety changes
 
-- Strictly validates the ListCdtInternetTraffic response. Missing, malformed,
-  negative, non-finite, or non-numeric usage is an error, never zero.
+- Strictly validates every CDT detail. Missing BusinessRegionId, malformed
+  TrafficDetails, invalid bytes, or an API error is never interpreted as zero.
 - Retries CDT reads three times with exponential backoff.
-- If usage cannot be trusted, the default policy is fail-closed: managed
-  Running instances receive StopInstances with StoppedMode=StopCharging.
-- No silent fallback to ordinary StopInstances.
-- Requires three consecutive valid CDT reads after an API failure before
-  automatic recovery is allowed.
-- Verifies ECS state after start/stop. If the API does not expose
-  StoppedMode=StopCharging, the controller explicitly reports that the billing
-  mode could not be independently confirmed.
+- Separates the mainland and overseas quota pools using each detail's
+  BusinessRegionId. Mainland regions are cn-* except cn-hongkong; Hong Kong and
+  other non-mainland regions use the overseas pool.
+- Uses decimal GB (1 GB = 1,000,000,000 bytes) to align threshold configuration
+  with published quota units.
+- Defaults to 80% of the applicable free quota: 16 GB mainland and 160 GB
+  overseas. Any configured threshold is capped at those safety ceilings.
+- If usage cannot be trusted, managed Running instances receive
+  StopInstances with StoppedMode=StopCharging after retries.
+- No silent fallback to ordinary stop.
+- Requires three consecutive valid reads after an API outage before automatic
+  restart is allowed.
+- Verifies the result through DescribeInstances.StoppedMode.
 - Uses a process lock to prevent overlapping cron/loop runs.
 - Does not automatically recreate a missing/released ECS. Re-creation creates
-  billable resources and must remain an explicit operator action.
-- Default threshold is 160 decimal GB and any configured value above 160 GB is
-  clamped. The original 180 value was expressed in GiB while the quota is
-  documented in GB, leaving a much smaller safety margin than intended.
+  billable resources and remains an explicit operator action.
+- Provisioning defaults no longer open SSH/ICMP to the Internet, no longer
+  create a shared bandwidth package unless explicitly requested, and no longer
+  silently fall back from SpotInterruptionBehavior=Stop to Terminate.
+- Persists RunInstances idempotency tokens before making the create request.
+- OSS bridge uses a persisted idempotency token and a finally cleanup path;
+  cleanup failures retain state and can be retried with --cleanup.
 
-## Important accounting limitation
+## CDT accounting model and limitations
 
-The controller sums the account-level Traffic values returned in
-ListCdtInternetTraffic. It intentionally does not infer a domestic/overseas
-split from undocumented fields. Alibaba Cloud documents separate monthly
-public-egress free quota pools: 20 GB for Mainland China and 200 GB for
-non-Mainland regions. The account aggregate is therefore a conservative
-guardrail, not a precise per-region quota meter. Other products and instances
-in the same account can consume CDT usage and cause an early stop. For
-predictable operation, use a dedicated account or account for all other
-outbound resources.
+Alibaba Cloud documents a monthly free public-egress quota of 20 GB for
+mainland China and 200 GB for regions outside mainland China. The quota is
+account-level, not per ECS. Traffic is aggregated across eligible
+pay-by-traffic resources. The controller groups TrafficDetails by
+BusinessRegionId so a Hong Kong ECS is guarded by the overseas pool and a
+mainland ECS by the mainland pool.
 
-The 220 GB free quota applies to outbound traffic from pay-by-traffic BGP
-resources; inbound traffic does not consume it. Fixed-bandwidth resources do
-not use this free quota. Confirm that the EIP/ECS has actually been switched
-to CDT billing in the Alibaba Cloud console.
+The configured 80% thresholds are safety margins, not free-quota guarantees.
+CDT usage statistics may lag actual traffic. A fast transfer burst can exceed
+the threshold before the next API sample and stop request take effect. Other
+resources in the same quota pool also consume the same account-level allowance.
+For higher confidence, use a dedicated Alibaba Cloud account and add a
+separate in-instance network counter/CloudMonitor signal; never rely on CDT
+polling alone for a hard cap.
+
+The CDT API endpoint region is configurable separately from the ECS region:
+- China site default: cn-hongkong
+- International site: ap-southeast-1
+
+Set cdt_api_region_id in config.yaml if your account uses the international
+site. The default config.yaml.template is for the China site.
+
+CDT free quota applies to eligible BGP pay-by-traffic public egress. Inbound
+traffic does not consume it. Pay-by-bandwidth resources are not charged through
+CDT. Verify the target ECS/EIP billing mode and the CDT service conversion in
+the Alibaba Cloud console before use. CDT does not itself enforce traffic
+limits or automatically shut down instances.
 
 ## Install / run
 
@@ -45,36 +68,47 @@ From the repository root:
 
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
-    .venv/bin/python keepalive.py --dry-run
-    .venv/bin/python keepalive.py
+    .venv/bin/python v2/keepalive.py --dry-run
+    .venv/bin/python v2/keepalive.py
 
 Run the controller on a separate always-on machine, not inside the ECS it
 controls. Example cron entry:
 
-    * * * * * cd /path/to/aliyun-cdt-sop && .venv/bin/python keepalive.py >> keepalive.log 2>&1
+    * * * * * cd /path/to/aliyun-cdt-sop && .venv/bin/python v2/keepalive.py >> keepalive-v2.log 2>&1
 
-Use --dry-run before enabling cron. The controller never reads or prints
-config.yaml contents; keep that file mode 0600 and out of Git.
+Use --dry-run before enabling cron. Keep config.yaml mode 0600 and out of Git.
+The controller never logs AccessKey values.
 
-## Recovery behavior
+## Provisioning notes
 
-- CDT API read error or malformed response: after retries, Running managed
-  instances are asked to enter StopCharging. The controller records a guard
-  marker and requires three consecutive valid reads before restarting.
-- ECS API failure: no claim of successful stop is made; inspect the log and
-  console.
-- ECS instance missing/released: no automatic creation occurs. Review the
-  account and run the provisioning workflow manually.
-- StopCharging not supported or not confirmed: no ordinary-stop fallback is
-  used. Verify the instance stopped billing mode in the ECS console.
+- Run provision.py --plan first.
+- SSH is closed by default. If remote SSH is required, pass a restricted
+  management CIDR with --ssh-cidr, for example 203.0.113.10/32. Do not use
+  0.0.0.0/0.
+- Shared bandwidth package creation is opt-in with --with-cbwp. It may incur
+  separate charges; do not enable it without checking the quote.
+- If a spot type does not support SpotInterruptionBehavior=Stop, provisioning
+  fails closed. Select another supported type; V2 will not silently choose
+  Terminate because that releases the instance.
+- Existing security groups created by the original version may still contain
+  old public ingress rules. Review them manually in the ECS console; V2 does
+  not silently revoke existing rules that may be in use.
+- The OSS bridge requires the management CIDR to permit SSH to the temporary
+  instance. If cleanup fails, use .venv/bin/python oss_bridge.py --cleanup.
 
 ## Tests
 
     python -m unittest discover -s v2/tests -v
+    python -m py_compile *.py v2/*.py
+
+Tests do not create or modify cloud resources.
 
 ## Official references
 
-- CDT overview and free quota: https://help.aliyun.com/zh/cdt/product-overview/
-- CDT billing and supported traffic rules: https://help.aliyun.com/zh/cdt/billing-1
-- CDT usage limitations: https://help.aliyun.com/zh/cdt/product-overview/limits
-- CDT billing query and regional accounting explanation: https://help.aliyun.com/zh/cdt/query-bills
+- CDT free quota and scope: https://www.alibabacloud.com/help/en/cdt/upgrade-to-cdt-billing
+- CDT billing overview and regional aggregation: https://www.alibabacloud.com/help/en/cdt/billing-1
+- CDT usage limitations and lack of automatic quota shutdown: https://www.alibabacloud.com/help/en/cdt/product-overview/limits
+- CDT bills and region/resource-level details: https://www.alibabacloud.com/help/en/cdt/query-bills
+- ECS DescribeInstances StoppedMode: https://www.alibabacloud.com/help/en/ecs/developer-reference/api-ecs-2014-05-26-describeinstances
+- ECS StopInstances: https://www.alibabacloud.com/help/en/ecs/developer-reference/api-ecs-2014-05-26-stopinstances
+- Spot interruption behavior: https://www.alibabacloud.com/help/en/ecs/developer-reference/api-ecs-2014-05-26-runinstances
