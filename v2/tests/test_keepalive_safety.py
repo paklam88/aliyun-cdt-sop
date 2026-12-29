@@ -70,6 +70,23 @@ class KeepaliveSafetyTests(unittest.TestCase):
         create.assert_called_once()
         bind.assert_called_once()
 
+    def test_auto_recreate_rejects_explicit_multi_instance_config(self):
+        acc = {"key": "main", "instances": [{"instance_id": "i-one"}]}
+        with self.assertRaises(RuntimeError):
+            keepalive.recreate_missing_instance(acc, object(), "cn-hongkong")
+
+    def test_opt_in_retries_missing_eip_binding(self):
+        info = {"Status": "Running", "EipAddress": {}}
+        state = {"eip_id": "eip-test"}
+        with patch.object(keepalive, "describe_instance", side_effect=[info, info]), \
+             patch.object(keepalive, "load_state", return_value=state), \
+             patch("provision.ensure_eip") as bind:
+            self.assertTrue(keepalive.start_instance(
+                object(), "cn-hongkong", "i-test", acc={"key": "main"},
+                defaults={"auto_recreate_missing": True},
+            ))
+        bind.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
