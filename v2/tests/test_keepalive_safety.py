@@ -30,6 +30,46 @@ class KeepaliveSafetyTests(unittest.TestCase):
             self.assertFalse(keepalive.stop_charging(object(), "cn-hongkong", "i-gone"))
         api.assert_not_called()
 
+    def test_recreation_is_dry_run_without_cloud_writes(self):
+        state = {
+            "zone": "cn-hongkong-b",
+            "instance_type": "ecs.test",
+            "image": "m-test",
+            "disk": "cloud_essd/1GiB/PL0",
+            "sg_id": "sg-test",
+            "keypair": "key-test",
+            "vswitch_cn-hongkong-b": "vsw-test",
+        }
+        acc = {"key": "main"}
+        with patch.object(keepalive, "load_state", return_value=state), \
+             patch("provision.ensure_instance") as create, \
+             patch("provision.ensure_eip") as bind:
+            self.assertFalse(keepalive.recreate_missing_instance(
+                acc, object(), "cn-hongkong", dry_run=True
+            ))
+        create.assert_not_called()
+        bind.assert_not_called()
+
+    def test_opt_in_recreation_reuses_saved_resources_and_rebinds_eip(self):
+        state = {
+            "zone": "cn-hongkong-b",
+            "instance_type": "ecs.test",
+            "image": "m-test",
+            "disk": "cloud_essd/1GiB/PL0",
+            "sg_id": "sg-test",
+            "keypair": "key-test",
+            "vswitch_cn-hongkong-b": "vsw-test",
+        }
+        acc = {"key": "main"}
+        with patch.object(keepalive, "load_state", return_value=state), \
+             patch("provision.ensure_instance", return_value="i-new") as create, \
+             patch("provision.ensure_eip", return_value=("eip-test", "203.0.113.5")) as bind:
+            self.assertTrue(keepalive.recreate_missing_instance(
+                acc, object(), "cn-hongkong", dry_run=False
+            ))
+        create.assert_called_once()
+        bind.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
