@@ -73,6 +73,7 @@ From the repository root:
 
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
+    .venv/bin/python v2/status.py
     .venv/bin/python v2/keepalive.py --dry-run
     .venv/bin/python v2/keepalive.py
 
