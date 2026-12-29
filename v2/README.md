@@ -115,7 +115,7 @@ Tests do not create or modify cloud resources.
 
 ## Official references
 
-- CDT free quota and scope: https://www.alibabacloud.com/help/en/cdt/upgrade-to-cdt-billing
+- CDT free quota and scope: https://www.alibabacloud.com/help/en/cdt/user-guide/upgrade-to-cdt-billing
 - CDT billing overview and regional aggregation: https://www.alibabacloud.com/help/en/cdt/billing-1
 - CDT usage limitations and lack of automatic quota shutdown: https://www.alibabacloud.com/help/en/cdt/product-overview/limits
 - CDT bills and region/resource-level details: https://www.alibabacloud.com/help/en/cdt/query-bills
