@@ -15,8 +15,8 @@ from aliyun_common import (  # noqa: E402
     STATE_DIR, call, ecs, load_config, load_state, make_client, save_state,
 )
 from v2.cdt_usage import (  # noqa: E402
-    DEFAULT_SAFE_THRESHOLD_GB, TrafficDataError, bytes_to_decimal_gb,
-    parse_total_bytes, safe_threshold, usage_percent,
+    TrafficDataError, scope_for_region, safe_threshold,
+    scope_usage_gb, usage_percent,
 )
 
 LOG = logging.getLogger("cdt-v2")
@@ -37,12 +37,15 @@ def acquire_lock():
         return None
 
 
-def query_usage_gb(client):
+def query_usage_by_scope(client, cdt_api_region):
     last_error = None
     for attempt in range(CDT_RETRIES):
         try:
-            response = call(client, "cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic")
-            return bytes_to_decimal_gb(parse_total_bytes(response))
+            response = call(
+                client, "cdt.aliyuncs.com", "2021-08-13",
+                "ListCdtInternetTraffic", RegionId=cdt_api_region,
+            )
+            return scope_usage_gb(response)
         except Exception as exc:
             last_error = exc
             if attempt + 1 < CDT_RETRIES:
@@ -58,18 +61,30 @@ def target_instances(acc, client, region):
             targets.append({
                 "instance_id": item["instance_id"],
                 "traffic_threshold_gb": item.get("traffic_threshold_gb"),
+                "region_id": item.get("region_id") or region,
             })
 
     if not targets:
         state = load_state(acc)
         if state.get("instance_id"):
-            targets = [{"instance_id": state["instance_id"], "traffic_threshold_gb": None}]
+            targets = [{
+                "instance_id": state["instance_id"],
+                "traffic_threshold_gb": None,
+                "region_id": region,
+            }]
 
     if not targets:
-        response = ecs(client, "DescribeInstances", RegionId=region, InstanceName="cdt-hk", PageSize=100)
+        response = ecs(
+            client, "DescribeInstances", RegionId=region,
+            InstanceName="cdt-hk", PageSize=100,
+        )
         instances = response.get("Instances", {}).get("Instance", [])
         targets = [
-            {"instance_id": item["InstanceId"], "traffic_threshold_gb": None}
+            {
+                "instance_id": item["InstanceId"],
+                "traffic_threshold_gb": None,
+                "region_id": region,
+            }
             for item in instances if item.get("InstanceName") == "cdt-hk"
         ]
 
@@ -80,7 +95,10 @@ def target_instances(acc, client, region):
 
 
 def describe_instance(client, region, instance_id):
-    response = ecs(client, "DescribeInstances", RegionId=region, InstanceIds=[instance_id])
+    response = ecs(
+        client, "DescribeInstances", RegionId=region,
+        InstanceIds=[instance_id],
+    )
     instances = response.get("Instances", {}).get("Instance", [])
     return instances[0] if instances else None
 
@@ -137,15 +155,18 @@ def stop_charging(client, region, instance_id, dry_run=False, reason="threshold"
         return True
 
     # Never fall back to ordinary StopInstances: it may continue charging compute.
-    ecs(client, "StopInstances", RegionId=region, InstanceIds=[instance_id], StoppedMode="StopCharging")
+    ecs(
+        client, "StopInstances", RegionId=region,
+        InstanceIds=[instance_id], StoppedMode="StopCharging",
+    )
     final_info = wait_for_status(client, region, instance_id, "Stopped")
     stopped_mode = final_info.get("StoppedMode")
     if stopped_mode == "StopCharging":
-        LOG.info("%s: stopped; API confirms StopCharging", instance_id)
+        LOG.info("%s: stopped; DescribeInstances confirms StopCharging", instance_id)
         return True
     LOG.error(
-        "%s: status is Stopped but API did not confirm StopCharging (StoppedMode=%r); "
-        "verify in ECS console before treating compute as non-billable",
+        "%s: status is Stopped but DescribeInstances did not confirm StopCharging "
+        "(StoppedMode=%r); verify billing mode in the ECS console",
         instance_id, stopped_mode,
     )
     return False
@@ -176,11 +197,12 @@ def start_instance(client, region, instance_id, dry_run=False):
     return True
 
 
-def handle_unknown_usage(acc, client, region, targets, dry_run=False, reason="CDT usage unavailable"):
+def handle_unknown_usage(acc, client, targets, dry_run=False, reason="CDT usage unavailable"):
     LOG.critical("%s; fail-closed policy is active", reason)
     if not dry_run:
         persist_guard(acc, blocked_due_to_api_error=True, valid_streak=0, last_error=reason)
     for target in targets:
+        region = target["region_id"]
         try:
             stop_charging(
                 client, region, target["instance_id"], dry_run=dry_run,
@@ -195,9 +217,9 @@ def process_account(key, acc, defaults, dry_run=False):
         LOG.warning("%s: no access key configured; skipped", key)
         return
 
-    client, region = make_client(acc, defaults)
+    client, default_region = make_client(acc, defaults)
     try:
-        targets = target_instances(acc, client, region)
+        targets = target_instances(acc, client, default_region)
     except Exception:
         LOG.exception("%s: cannot enumerate managed instances; no automatic action", key)
         return
@@ -206,17 +228,20 @@ def process_account(key, acc, defaults, dry_run=False):
         LOG.warning("%s: no managed cdt-hk instance found", key)
         return
 
+    cdt_api_region = defaults.get("cdt_api_region_id") or "cn-hongkong"
     try:
-        used_gb = query_usage_gb(client)
+        usage_by_scope = query_usage_by_scope(client, cdt_api_region)
     except Exception as exc:
-        handle_unknown_usage(acc, client, region, targets, dry_run=dry_run, reason=str(exc))
+        handle_unknown_usage(
+            acc, client, targets, dry_run=dry_run, reason=str(exc),
+        )
         return
 
     guard = guard_state(acc)
     if guard.get("blocked_due_to_api_error"):
         streak = int(guard.get("valid_streak", 0)) + 1
         if not dry_run:
-            persist_guard(acc, valid_streak=streak, last_valid_usage_gb=used_gb)
+            persist_guard(acc, valid_streak=streak, last_valid_usage_by_scope=usage_by_scope)
         if streak < RECOVERY_VALID_READS:
             LOG.warning(
                 "%s: CDT API recovered but only %d/%d valid reads; instances remain stopped",
@@ -225,44 +250,51 @@ def process_account(key, acc, defaults, dry_run=False):
             for target in targets:
                 try:
                     stop_charging(
-                        client, region, target["instance_id"], dry_run=dry_run,
-                        reason="waiting_for_stable_CDT_recovery",
+                        client, target["region_id"], target["instance_id"],
+                        dry_run=dry_run, reason="waiting_for_stable_CDT_recovery",
                     )
                 except Exception:
                     LOG.exception("%s: stop verification failed", target["instance_id"])
             return
         if not dry_run:
-            persist_guard(acc, blocked_due_to_api_error=False, valid_streak=0, last_error=None)
+            persist_guard(
+                acc, blocked_due_to_api_error=False, valid_streak=0, last_error=None,
+            )
         LOG.info("%s: CDT API stable after %d valid reads", key, streak)
 
-    default_threshold = safe_threshold(defaults.get("traffic_threshold_gb", DEFAULT_SAFE_THRESHOLD_GB))
-    LOG.info("%s: account aggregate CDT usage %.3f decimal GB", key, used_gb)
+    LOG.info(
+        "%s: CDT quota pools: mainland=%.3f GB, overseas=%.3f GB",
+        key, usage_by_scope["mainland"], usage_by_scope["overseas"],
+    )
 
     for target in targets:
-        configured = target.get("traffic_threshold_gb")
-        threshold = safe_threshold(configured if configured is not None else default_threshold)
+        instance_region = target["region_id"]
+        scope = scope_for_region(instance_region)
+        used_gb = usage_by_scope[scope]
+        threshold = safe_threshold(target.get("traffic_threshold_gb")
+                                   if target.get("traffic_threshold_gb") is not None
+                                   else defaults.get("traffic_threshold_gb"), scope)
         percent = usage_percent(used_gb, threshold)
-        LOG.info("%s: %.1f%% of %.1f GB safety threshold; instance=%s", key, percent, threshold, target["instance_id"])
-        if percent >= 90:
-            LOG.warning("%s: 90%% usage warning", key)
-        elif percent >= 85:
-            LOG.warning("%s: 85%% usage warning", key)
-        elif percent >= 70:
-            LOG.warning("%s: 70%% usage warning", key)
-        elif percent >= 50:
-            LOG.info("%s: 50%% usage warning", key)
+        LOG.info(
+            "%s: region=%s scope=%s usage=%.3f GB; %.1f%% of %.1f GB threshold; instance=%s",
+            key, instance_region, scope, used_gb, percent, threshold, target["instance_id"],
+        )
+
+        for level in (50, 70, 85, 90):
+            if percent >= level:
+                LOG.warning("%s: CDT %s pool reached %d%% of safety threshold", key, scope, level)
 
         if used_gb >= threshold:
             try:
                 stop_charging(
-                    client, region, target["instance_id"], dry_run=dry_run,
-                    reason=f"usage {used_gb:.3f} GB >= threshold {threshold:.1f} GB",
+                    client, instance_region, target["instance_id"], dry_run=dry_run,
+                    reason=f"{scope} usage {used_gb:.3f} GB >= threshold {threshold:.1f} GB",
                 )
             except Exception:
                 LOG.exception("%s: threshold stop failed", target["instance_id"])
         else:
             try:
-                start_instance(client, region, target["instance_id"], dry_run=dry_run)
+                start_instance(client, instance_region, target["instance_id"], dry_run=dry_run)
             except Exception:
                 LOG.exception("%s: start failed", target["instance_id"])
 
