@@ -7,7 +7,8 @@ access_key_secret: ""
 
 # ---- 以下全部可选 ----
 # region_id: cn-hongkong
-# traffic_threshold_gb: 180
+# cdt_api_region_id: cn-hongkong  # international site: ap-southeast-1
+# traffic_threshold_gb: 160  # V2 caps mainland at 16GB and overseas at 160GB
 # check_interval_seconds: 60
 # instance_type: ecs.e-c4m1.large
 # zone_id: cn-hongkong-d
