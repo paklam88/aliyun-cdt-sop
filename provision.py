@@ -260,8 +260,16 @@ def ensure_eip(client, region, st, key, iid):
     wait(lambda: eip()["Status"], "EIP", {"Available", "InUse"})
     e = eip()
     if e.get("InstanceId") != iid:
-        if e.get("InstanceId"):
-            sys.exit(f"EIP 已绑定到别的实例 {e['InstanceId']}")
+        old_instance_id = e.get("InstanceId")
+        if old_instance_id:
+            # Only detach automatically when the old ECS is confirmed absent.
+            # If it still exists (or cannot be queried), do not steal its EIP.
+            old_instance = instance_info(client, region, old_instance_id)
+            if old_instance is not None:
+                sys.exit(f"EIP 仍绑定到存在的旧实例 {old_instance_id}，拒绝自动解绑")
+            vpc(client, "UnassociateEipAddress", RegionId=region, AllocationId=st["eip_id"])
+            log(f"EIP 已从不存在的旧实例 {old_instance_id} 解绑")
+            wait(lambda: eip()["Status"], "EIP 解绑", {"Available"})
         vpc(client, "AssociateEipAddress", RegionId=region, AllocationId=st["eip_id"], InstanceId=iid, InstanceType="EcsInstance")
         log(f"EIP {st['eip_ip']} 绑定到 {iid}")
         wait(lambda: eip()["Status"], "EIP 绑定", {"InUse"})
