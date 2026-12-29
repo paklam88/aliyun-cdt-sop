@@ -32,6 +32,7 @@
 | `check_boot.py` | 拉实例串口输出和截图 |
 | `keepalive.py` | 原始版保活脚本（仅兼容旧流程，不建议新部署） |
 | `v2/keepalive.py` | V2 fail-closed 保活；按 BusinessRegionId 分内地/非内地额度；`--dry-run` / `--loop` |
+| `v2/status.py` | V2 只读状态：额度池、实例状态、停机模式和 EIP 绑定 |
 | `ram-policy-setup.json` | 建机阶段最小化自定义策略（可选，系统策略够用） |
 | `ram-policy.json` | 保活阶段最小权限 |
 | `ram-role-trust-ecs.json` | 镜像导入角色的信任策略 |
@@ -42,7 +43,7 @@
 
 所有命令在仓库根目录执行，Python 用 `.venv/bin/python`。
 
-接手先跑一条：`.venv/bin/python status.py`（有 venv 和 config 之后）。它会逐账号给出凭证、缺的权限、镜像状态、实例状态、CDT 用量，最后一行"下一步"直接对应下表的步骤号；`--json` 得到同样内容的机器可读版。下表是每步的细节和失败处理。
+接手先跑一条：`.venv/bin/python v2/status.py`（有 venv 和 config 之后）。它会逐账号给出凭证、缺的权限、镜像状态、实例状态、CDT 用量，最后一行"下一步"直接对应下表的步骤号；`--json` 得到同样内容的机器可读版。下表是每步的细节和失败处理。
 
 | # | 检查 | 命令 | 成功标志 | 不满足时 |
 | --- | --- | --- | --- | --- |
