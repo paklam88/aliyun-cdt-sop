@@ -23,8 +23,13 @@ statistics are billing telemetry, not a network traffic shaper.
   restart is allowed.
 - Verifies the result through DescribeInstances.StoppedMode.
 - Uses a process lock to prevent overlapping cron/loop runs.
-- Does not automatically recreate a missing/released ECS. Re-creation creates
-  billable resources and remains an explicit operator action.
+- Missing/released ECS is not recreated by default. Set auto_recreate_missing: true
+  only if you explicitly want the controller to create a replacement when CDT
+  usage is valid and below threshold. This can create billable ECS/EIP resources.
+- During opt-in recreation, the controller reuses saved image/disk/VPC/subnet/SG
+  settings, persists the RunInstances idempotency token, and re-associates the
+  existing EIP only after confirming the old ECS no longer exists. It refuses
+  to detach an EIP from an existing old instance.
 - Provisioning defaults no longer open SSH/ICMP to the Internet, no longer
   create a shared bandwidth package unless explicitly requested, and no longer
   silently fall back from SpotInterruptionBehavior=Stop to Terminate.
@@ -85,6 +90,10 @@ The controller never logs AccessKey values.
 - SSH is closed by default. If remote SSH is required, pass a restricted
   management CIDR with --ssh-cidr, for example 203.0.113.10/32. Do not use
   0.0.0.0/0.
+- Automatic ECS recreation is disabled by default. To enable it, set
+  auto_recreate_missing: true in config.yaml. This requires provisioning-level
+  ECS/EIP permissions and can create new billable resources; keep it false if
+  you want manual approval before rebuilding.
 - Shared bandwidth package creation is opt-in with --with-cbwp. It may incur
   separate charges; do not enable it without checking the quote.
 - If a spot type does not support SpotInterruptionBehavior=Stop, provisioning
