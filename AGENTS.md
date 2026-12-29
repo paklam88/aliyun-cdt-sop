@@ -30,7 +30,7 @@
 | `oss_bridge.py` | 本机上行慢时用临时实例中转镜像到 OSS，预签名 URL，AK 不落地 |
 | `provision.py` | 建 VPC/交换机/安全组/密钥对/实例/EIP；`--plan` 只看不建 |
 | `check_boot.py` | 拉实例串口输出和截图 |
-| `v2/keepalive.py` | 原始版保活脚本（仅兼容旧流程，不建议新部署） |
+| `keepalive.py` | 原始版保活脚本（仅兼容旧流程，不建议新部署） |
 | `v2/keepalive.py` | V2 fail-closed 保活；按 BusinessRegionId 分内地/非内地额度；`--dry-run` / `--loop` |
 | `ram-policy-setup.json` | 建机阶段最小化自定义策略（可选，系统策略够用） |
 | `ram-policy.json` | 保活阶段最小权限 |
@@ -51,9 +51,9 @@
 | 2 | 凭证有效 | `.venv/bin/python check_config.py` | 输出 `全部通过`；"还没有实例"是提示不是错误 | 按失败行查 `docs/errors.md` |
 | 3 | 权限齐全 | `.venv/bin/python provision.py --plan` | 没有 `MISS` 行；`CreateCommonBandwidthPackage` 的 `RISK_CONTROL_REJECTION` 可忽略 | 把 MISS 对应的策略名列给用户（README 第 2 步），加好后重跑 |
 | 4 | 镜像就绪 | `.venv/bin/python import_image.py --status` | `alpine-cloud … Available` | 执行下面"导入镜像" |
-| 5 | 建机 | `.venv/bin/python provision.py --image alpine-cloud` | 最后一行 `完成: 公网 IP …` | 报错查 `docs/errors.md`，修后重跑同一命令 |
+| 5 | 建机 | `.venv/bin/python provision.py --image alpine-cloud`（如需 SSH，追加 `--ssh-cidr <管理机公网IP>/32`） | 最后一行 `完成: 公网 IP …` | 报错查 `docs/errors.md`，修后重跑同一命令 |
 | 6 | 实例可用 | 见"验证" | 四项都通过 | 查 `docs/errors.md` |
-| 7 | 保活逻辑 | `.venv/bin/python v2/keepalive.py --dry-run` | 输出 `期望 Running` 且实际 Running | 查 CDT 权限 |
+| 7 | 保活逻辑 | `.venv/bin/python v2/keepalive.py --dry-run` | 正确显示内地/非内地额度池、阈值和实例决策，无 API 错误 | 查 CDT 权限与 `cdt_api_region_id` |
 | 8 | 保活部署 | 见"保活部署" | crontab 已加且日志正常 | 建完后主动问用户放哪台机器、由你装还是用户自己装 |
 
 ### 导入镜像（第 4 步不满足时）
