@@ -34,7 +34,8 @@
 | `v2/keepalive.py` | V2 fail-closed 保活；按 BusinessRegionId 分内地/非内地额度；`--dry-run` / `--loop` |
 | `v2/status.py` | V2 只读状态：额度池、实例状态、停机模式和 EIP 绑定 |
 | `ram-policy-setup.json` | 建机阶段最小化自定义策略（可选，系统策略够用） |
-| `ram-policy.json` | 保活阶段最小权限 |
+| `ram-policy.json` | 普通保活最小权限 |
+| `ram-policy-recovery.json` | 可选自动重建/重新绑定 EIP 的额外权限，仅在明确启用时使用 |
 | `ram-role-trust-ecs.json` | 镜像导入角色的信任策略 |
 | `v2/cdt_usage.py` / `v2/tests/` | V2 流量口径与单元测试 |
 | `state/<name>.json` | 已建资源 ID，不含密钥，不提交 |
