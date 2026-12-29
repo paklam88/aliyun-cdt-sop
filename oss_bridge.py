@@ -128,7 +128,7 @@ def main():
                 f'echo "{digest}  {name}" | {algo}sum -c -',
                 f'curl -fsS -X PUT -T "{name}" -H "Content-Type:" "{signed}" -o /dev/null -w "upload http=%{{http_code}}\\n"',
             ]
-        res = subprocess.run(ssh + ["bash", "-s"], input="\\n".join(script) + "\\n",
+        res = subprocess.run(ssh + ["bash", "-s"], input="\n".join(script) + "\n",
                               capture_output=True, text=True, timeout=900)
         print(res.stdout)
         if res.returncode != 0:
