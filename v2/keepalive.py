@@ -335,9 +335,14 @@ def process_account(key, acc, defaults, dry_run=False):
             key, instance_region, scope, used_gb, percent, threshold, target["instance_id"],
         )
 
-        for level in (50, 70, 85, 90):
-            if percent >= level:
-                LOG.warning("%s: CDT %s pool reached %d%% of safety threshold", key, scope, level)
+        warning_levels = (140, 160, 170) if scope == "overseas" and threshold == 180 else (
+            threshold * 0.70, threshold * 0.85, threshold * 0.95,
+        )
+        for index, level in reversed(list(enumerate(warning_levels, start=1))):
+            if used_gb >= level:
+                LOG.warning("%s: CDT %s warning level %d: %.3f GB >= %.2f GB",
+                            key, scope, index, used_gb, level)
+                break
 
         if used_gb >= threshold:
             try:

@@ -9,7 +9,7 @@
 - [V2 保活控制器](v2/keepalive.py)
 - [V2 单元测试](v2/tests/)
 
-V2 主要改进：按 BusinessRegionId 分开计算内地 20GB 与非内地 200GB 免费额度；默认使用 80% 安全阈值（内地 16GB、非内地 160GB）；CDT API 数据异常时 fail-closed；连续三次有效读取后才恢复；停机只请求 StopCharging 并验证 StoppedMode；避免重叠执行；建机默认不开放公网 SSH、不创建共享带宽包、不静默降级抢占中断策略。
+V2 主要改进：按 BusinessRegionId 分开计算内地 20GB 与非内地 200GB 免费额度；默认停机阈值为内地 16GB、非内地 180GB（非内地预留20GB；140/160/170GB分级日志预警），支持自定义且不超过对应额度；CDT API 数据异常时 fail-closed；连续三次有效读取后才恢复；停机只请求 StopCharging 并验证 StoppedMode；避免重叠执行；建机默认不开放公网 SSH、不创建共享带宽包、不静默降级抢占中断策略。
 
 ## 原始 SOP
 

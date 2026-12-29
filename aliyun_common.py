@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 CONFIG = ROOT / "config.yaml"
 STATE_DIR = ROOT / "state"
 TOP_KEYS = ("region_id", "cdt_api_region_id", "traffic_threshold_gb", "check_interval_seconds", "instance_type", "zone_id", "auto_recreate_missing")
-DEFAULTS = {"region_id": "cn-hongkong", "cdt_api_region_id": "cn-hongkong", "traffic_threshold_gb": 160, "check_interval_seconds": 60, "auto_recreate_missing": False}
+DEFAULTS = {"region_id": "cn-hongkong", "cdt_api_region_id": "cn-hongkong", "traffic_threshold_gb": None, "check_interval_seconds": 60, "auto_recreate_missing": False}
 
 ApiError = (ClientException, ServerException)
 

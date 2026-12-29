@@ -13,7 +13,8 @@ class TrafficDataError(ValueError):
 DECIMAL_GB = 1_000_000_000
 MAINLAND_QUOTA_GB = 20.0
 OVERSEAS_QUOTA_GB = 200.0
-SAFETY_RATIO = 0.80
+MAINLAND_DEFAULT_GB = 16.0
+OVERSEAS_DEFAULT_GB = 180.0
 
 
 def scope_for_region(region_id):
@@ -62,13 +63,15 @@ def scope_usage_gb(response):
 
 
 def safe_threshold(configured_value, scope):
-    """Return a conservative decimal-GB threshold, capped at 80% of that pool."""
+    """Default to 16 GB mainland / 180 GB overseas; cap at the quota."""
     if scope not in ("mainland", "overseas"):
         raise TrafficDataError(f"unknown CDT quota scope: {scope}")
-    maximum = (MAINLAND_QUOTA_GB if scope == "mainland" else OVERSEAS_QUOTA_GB) * SAFETY_RATIO
+    maximum = MAINLAND_QUOTA_GB if scope == "mainland" else OVERSEAS_QUOTA_GB
     if configured_value is None:
-        return maximum
+        return MAINLAND_DEFAULT_GB if scope == "mainland" else OVERSEAS_DEFAULT_GB
     try:
+        if isinstance(configured_value, bool):
+            raise ValueError("boolean threshold")
         value = float(configured_value)
     except (TypeError, ValueError) as exc:
         raise TrafficDataError("traffic_threshold_gb must be numeric") from exc

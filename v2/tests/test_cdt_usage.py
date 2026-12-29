@@ -52,9 +52,11 @@ class CdtUsageTests(unittest.TestCase):
 
     def test_thresholds_are_scoped_and_clamped(self):
         self.assertEqual(safe_threshold(None, "mainland"), 16.0)
-        self.assertEqual(safe_threshold(None, "overseas"), 160.0)
-        self.assertEqual(safe_threshold(180, "overseas"), 160.0)
-        self.assertEqual(safe_threshold(30, "mainland"), 16.0)
+        self.assertEqual(safe_threshold(None, "overseas"), 180.0)
+        self.assertEqual(safe_threshold(180, "overseas"), 180.0)
+        self.assertEqual(safe_threshold(195, "overseas"), 195.0)
+        self.assertEqual(safe_threshold(250, "overseas"), 200.0)
+        self.assertEqual(safe_threshold(30, "mainland"), 20.0)
         self.assertEqual(safe_threshold(10, "mainland"), 10.0)
 
     def test_threshold_rejects_bad_values(self):

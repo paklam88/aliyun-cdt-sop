@@ -14,8 +14,10 @@ statistics are billing telemetry, not a network traffic shaper.
   other non-mainland regions use the overseas pool.
 - Uses decimal GB (1 GB = 1,000,000,000 bytes) to align threshold configuration
   with published quota units.
-- Defaults to 80% of the applicable free quota: 16 GB mainland and 160 GB
-  overseas. Any configured threshold is capped at those safety ceilings.
+- Defaults to 16 GB mainland and 180 GB overseas. The overseas default emits
+  warning logs at 140/160/170 GB and reserves 20 GB before the free quota ceiling.
+  Configured thresholds may be customized up to the applicable quota (20/200 GB).
+  For custom thresholds, warning levels scale to 70/85/95% of the threshold.
 - If usage cannot be trusted, managed Running instances receive
   StopInstances with StoppedMode=StopCharging after retries.
 - No silent fallback to ordinary stop.
@@ -46,7 +48,7 @@ pay-by-traffic resources. The controller groups TrafficDetails by
 BusinessRegionId so a Hong Kong ECS is guarded by the overseas pool and a
 mainland ECS by the mainland pool.
 
-The configured 80% thresholds are safety margins, not free-quota guarantees.
+The default 16/180 GB thresholds are safety margins, not free-quota guarantees.
 CDT usage statistics may lag actual traffic. A fast transfer burst can exceed
 the threshold before the next API sample and stop request take effect. Other
 resources in the same quota pool also consume the same account-level allowance.
