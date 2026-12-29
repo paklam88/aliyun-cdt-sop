@@ -10,6 +10,7 @@ access_key_secret: ""
 # cdt_api_region_id: cn-hongkong  # international site: ap-southeast-1
 # traffic_threshold_gb: 160  # V2 caps mainland at 16GB and overseas at 160GB
 # check_interval_seconds: 60
+# auto_recreate_missing: false  # true 会在 ECS 不存在时自动重建，可能产生费用
 # instance_type: ecs.e-c4m1.large
 # zone_id: cn-hongkong-d
 
