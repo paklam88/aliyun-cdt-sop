@@ -8,6 +8,7 @@
 """
 import argparse
 import datetime
+import hashlib
 import secrets
 import sys
 import time
@@ -27,6 +28,14 @@ def log(msg):
 def image_status(client, region, image_id):
     lst = ecs(client, "DescribeImages", RegionId=region, ImageId=image_id, Status=IMG_STATUS)["Images"]["Image"]
     return (lst[0]["Status"], lst[0].get("Progress")) if lst else ("NotFound", "")
+
+
+def file_sha512(path):
+    digest = hashlib.sha512()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def main():
@@ -62,7 +71,7 @@ def main():
 
         bucket_name = st.get("oss_bucket") or f"cdt-img-{key}-{secrets.token_hex(3)}"
         auth = oss2.Auth(acc["access_key_id"], acc["access_key_secret"])
-        bucket = oss2.Bucket(auth, f"https://oss-{region}.aliyuncs.com", bucket_name, enable_crc=False, connect_timeout=300)
+        bucket = oss2.Bucket(auth, f"https://oss-{region}.aliyuncs.com", bucket_name, enable_crc=True, connect_timeout=300)
         try:
             bucket.get_bucket_info()
         except oss2.exceptions.NoSuchBucket:
@@ -73,18 +82,31 @@ def main():
 
         path = Path(args.file)
         obj = path.name
-        if bucket.object_exists(obj) and bucket.head_object(obj).content_length == path.stat().st_size:
-            log(f"OSS 已有 {obj}，跳过上传")
+        size = path.stat().st_size
+        digest = file_sha512(path)
+        known = (st.get("oss_objects") or {}).get(obj, {})
+        exists = bucket.object_exists(obj)
+        remote_size = bucket.head_object(obj).content_length if exists else None
+        if exists and remote_size == size and known.get("sha512") == digest:
+            log(f"OSS 已有 {obj}，大小和本地 SHA-512 均匹配，跳过上传")
         else:
-            log(f"上传 {obj} ({path.stat().st_size / 2 ** 20:.1f} MB) -> oss://{bucket_name}/{obj}")
+            log(f"上传 {obj} ({size / 2 ** 20:.1f} MB) -> oss://{bucket_name}/{obj}")
             last = [0]
             def prog(done, total):
                 pct = int(done * 100 / total)
                 if pct >= last[0] + 10:
                     last[0] = pct
                     log(f"  上传进度 {pct}%")
-            oss2.resumable_upload(bucket, obj, str(path), multipart_threshold=2 * 2 ** 20, part_size=1 * 2 ** 20, num_threads=2, progress_callback=prog)
-            log("上传完成")
+            oss2.resumable_upload(
+                bucket, obj, str(path), multipart_threshold=2 * 2 ** 20,
+                part_size=1 * 2 ** 20, num_threads=2, progress_callback=prog,
+            )
+            uploaded_size = bucket.head_object(obj).content_length
+            if uploaded_size != size:
+                raise RuntimeError(f"OSS 上传后大小校验失败：{uploaded_size} != {size}")
+            st.setdefault("oss_objects", {})[obj] = {"size": size, "sha512": digest}
+            save_state(key, st)
+            log("上传完成，CRC 校验与大小校验通过")
 
         if not images.get(args.name, {}).get("image_id"):
             lst = ecs(client, "DescribeImages", RegionId=region, ImageOwnerAlias="self", ImageName=args.name, Status=IMG_STATUS)["Images"]["Image"]
