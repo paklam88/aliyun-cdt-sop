@@ -65,7 +65,7 @@ def main():
 
     bucket_name = st["oss_bucket"]
     auth = oss2.Auth(acc["access_key_id"], acc["access_key_secret"])
-    pub = oss2.Bucket(auth, f"https://oss-{region}.aliyuncs.com", bucket_name, enable_crc=False, connect_timeout=120)
+    pub = oss2.Bucket(auth, f"https://oss-{region}.aliyuncs.com", bucket_name, enable_crc=True, connect_timeout=120)
     internal = oss2.Bucket(auth, f"https://oss-{region}-internal.aliyuncs.com", bucket_name, enable_crc=True)
 
     jobs = []
@@ -103,6 +103,9 @@ def main():
         save_state(key, st)
         log(f"创建临时实例 {bid}，等待运行...")
     try:
+        current = P.instance_info(client, region, bid)
+        if current and current.get("Status") == "Stopped":
+            ecs(client, "StartInstances", RegionId=region, InstanceIds=[bid])
         P.wait(lambda: (P.instance_info(client, region, bid) or {}).get("Status"), "临时实例", {"Running"})
         ip = (P.instance_info(client, region, bid).get("PublicIpAddress", {}).get("IpAddress") or [None])[0]
         log(f"临时实例 {bid} 公网 IP {ip}")
