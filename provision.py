@@ -295,15 +295,20 @@ def ensure_cbwp(client, region, st, key, eip_id, bw, charge):
 
 
 # ---------- 主流程 ----------
-def preflight(client, region, quiet=False):
+def preflight(client, region, quiet=False, include_cbwp=False):
     checks = {
         "ecs:DescribeInstances": lambda: ecs(client, "DescribeInstances", RegionId=region, PageSize=1),
         "vpc:CreateVpc(DryRun)": lambda: vpc(client, "CreateVpc", RegionId=region, CidrBlock=VPC_CIDR, DryRun="true"),
         "vpc:AllocateEipAddress(DryRun)": lambda: vpc(client, "AllocateEipAddress", RegionId=region, InternetChargeType="PayByTraffic", Bandwidth=200, DryRun="true"),
-        "vpc:CreateCommonBandwidthPackage(DryRun)": lambda: vpc(client, "CreateCommonBandwidthPackage", RegionId=region, Bandwidth=1000, InternetChargeType="PayByDominantTraffic", DryRun="true"),
         "cdt:GetCdtServiceStatus": lambda: call(client, "cdt.aliyuncs.com", "2021-08-13", "GetCdtServiceStatus"),
         "cdt:ListCdtInternetTraffic": lambda: call(client, "cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic"),
     }
+    if include_cbwp:
+        checks["vpc:CreateCommonBandwidthPackage(DryRun)"] = lambda: vpc(
+            client, "CreateCommonBandwidthPackage", RegionId=region,
+            Bandwidth=1000, InternetChargeType="PayByDominantTraffic", DryRun="true",
+        )
+
     missing = []
     for name, fn in checks.items():
         try:
@@ -367,7 +372,7 @@ def main():
                 print(f"按名称找到已有实例 {found['InstanceId']}，复用")
 
         print("权限预检:")
-        missing = preflight(client, region)
+        missing = preflight(client, region, include_cbwp=args.with_cbwp)
         eip_ok = not any(m.startswith("vpc:AllocateEipAddress") for m in missing)
 
         image, image_desc, disk_cat, disk_size, pl = resolve_image(client, region, st, args.image)
