@@ -1,7 +1,7 @@
-"""Strict parsing for Alibaba Cloud ListCdtInternetTraffic.
+"""Strict CDT usage parsing and quota-scope accounting.
 
-The API response is treated as an account-level aggregate. We deliberately do
-not invent a domestic/overseas split from undocumented response fields.
+ListCdtInternetTraffic returns TrafficDetails containing BusinessRegionId and
+Traffic (bytes). Mainland and non-mainland free quotas are separate pools.
 """
 from math import isfinite
 
@@ -11,33 +11,43 @@ class TrafficDataError(ValueError):
 
 
 DECIMAL_GB = 1_000_000_000
-DEFAULT_SAFE_THRESHOLD_GB = 160.0
-MAX_SAFE_THRESHOLD_GB = 160.0
+MAINLAND_QUOTA_GB = 20.0
+OVERSEAS_QUOTA_GB = 200.0
+SAFETY_RATIO = 0.80
 
 
-def parse_total_bytes(response):
+def scope_for_region(region_id):
+    if not isinstance(region_id, str) or not region_id.strip():
+        raise TrafficDataError("region_id is missing")
+    region_id = region_id.strip()
+    return "mainland" if region_id.startswith("cn-") and region_id != "cn-hongkong" else "overseas"
+
+
+def parse_scope_bytes(response):
     if not isinstance(response, dict):
         raise TrafficDataError("CDT response is not a JSON object")
-
     details = response.get("TrafficDetails")
     if not isinstance(details, list):
         raise TrafficDataError("CDT response has no valid TrafficDetails array")
 
-    total = 0
+    totals = {"mainland": 0, "overseas": 0}
     for index, detail in enumerate(details):
-        if not isinstance(detail, dict) or "Traffic" not in detail:
+        if not isinstance(detail, dict):
+            raise TrafficDataError(f"TrafficDetails[{index}] is not an object")
+        if "Traffic" not in detail:
             raise TrafficDataError(f"TrafficDetails[{index}] has no Traffic field")
+        if "BusinessRegionId" not in detail:
+            raise TrafficDataError(f"TrafficDetails[{index}] has no BusinessRegionId")
 
         value = detail["Traffic"]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TrafficDataError(f"TrafficDetails[{index}].Traffic is not numeric")
-        if not isfinite(value) or value < 0:
+        if not isfinite(value) or value < 0 or int(value) != value:
             raise TrafficDataError(f"TrafficDetails[{index}].Traffic is invalid")
-        if int(value) != value:
-            raise TrafficDataError(f"TrafficDetails[{index}].Traffic is not whole bytes")
-        total += int(value)
 
-    return total
+        scope = scope_for_region(detail["BusinessRegionId"])
+        totals[scope] += int(value)
+    return totals
 
 
 def bytes_to_decimal_gb(total_bytes):
@@ -46,17 +56,25 @@ def bytes_to_decimal_gb(total_bytes):
     return total_bytes / DECIMAL_GB
 
 
-def safe_threshold(configured_value):
-    """Return a conservative decimal-GB threshold, clamped to 160 GB."""
+def scope_usage_gb(response):
+    totals = parse_scope_bytes(response)
+    return {scope: bytes_to_decimal_gb(value) for scope, value in totals.items()}
+
+
+def safe_threshold(configured_value, scope):
+    """Return a conservative decimal-GB threshold, capped at 80% of that pool."""
+    if scope not in ("mainland", "overseas"):
+        raise TrafficDataError(f"unknown CDT quota scope: {scope}")
+    maximum = (MAINLAND_QUOTA_GB if scope == "mainland" else OVERSEAS_QUOTA_GB) * SAFETY_RATIO
     if configured_value is None:
-        return DEFAULT_SAFE_THRESHOLD_GB
+        return maximum
     try:
         value = float(configured_value)
     except (TypeError, ValueError) as exc:
         raise TrafficDataError("traffic_threshold_gb must be numeric") from exc
     if not isfinite(value) or value <= 0:
         raise TrafficDataError("traffic_threshold_gb must be positive and finite")
-    return min(value, MAX_SAFE_THRESHOLD_GB)
+    return min(value, maximum)
 
 
 def usage_percent(used_gb, threshold_gb):
