@@ -172,10 +172,53 @@ def stop_charging(client, region, instance_id, dry_run=False, reason="threshold"
     return False
 
 
-def start_instance(client, region, instance_id, dry_run=False):
+def recreate_missing_instance(acc, client, region, dry_run=False):
+    state = load_state(acc)
+    required = ("zone", "instance_type", "image", "disk", "sg_id", "keypair")
+    missing = [name for name in required if not state.get(name)]
+    if missing:
+        raise RuntimeError("cannot recreate ECS; state is missing: " + ", ".join(missing))
+
+    zone = state["zone"]
+    vswitch = state.get(f"vswitch_{zone}")
+    if not vswitch:
+        raise RuntimeError(f"cannot recreate ECS; state is missing vswitch_{zone}")
+
+    if dry_run:
+        LOG.warning("dry-run: would recreate missing ECS and re-associate its EIP; no resources created")
+        return False
+
+    disk_parts = state["disk"].split("/")
+    if len(disk_parts) != 3:
+        raise RuntimeError(f"unrecognized stored disk configuration: {state['disk']}")
+    disk_category = disk_parts[0]
+    disk_size = int(disk_parts[1].replace("GiB", ""))
+    performance_level = None if disk_parts[2] in ("None", "") else disk_parts[2]
+
+    import provision as P
+
+    account_key = acc["key"]
+    new_id = P.ensure_instance(
+        client, region, state, account_key, zone, state["instance_type"],
+        state["image"], disk_category, disk_size, performance_level,
+        vswitch, state["sg_id"], state["keypair"],
+    )
+    eip_id, eip_ip = P.ensure_eip(client, region, state, account_key, new_id)
+    LOG.warning("recreated ECS %s and verified EIP association %s (%s)", new_id, eip_ip, eip_id)
+    return True
+
+
+def start_instance(client, region, instance_id, dry_run=False, acc=None, defaults=None):
     info = describe_instance(client, region, instance_id)
     if not info:
-        LOG.error("%s: ECS instance not found; automatic recreation is disabled", instance_id)
+        if defaults and defaults.get("auto_recreate_missing") and acc:
+            LOG.warning("%s: ECS instance missing; auto_recreate_missing is enabled", instance_id)
+            return recreate_missing_instance(acc, client, region, dry_run=dry_run)
+        LOG.error(
+            "%s: ECS instance not found; automatic recreation is disabled. "
+            "Run provision.py manually or explicitly enable auto_recreate_missing.",
+            instance_id,
+        )
         return False
 
     status = info.get("Status")
@@ -294,7 +337,10 @@ def process_account(key, acc, defaults, dry_run=False):
                 LOG.exception("%s: threshold stop failed", target["instance_id"])
         else:
             try:
-                start_instance(client, instance_region, target["instance_id"], dry_run=dry_run)
+                start_instance(
+                    client, instance_region, target["instance_id"], dry_run=dry_run,
+                    acc=acc, defaults=defaults,
+                )
             except Exception:
                 LOG.exception("%s: start failed", target["instance_id"])
 
