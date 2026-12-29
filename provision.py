@@ -19,6 +19,7 @@ import datetime
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from aliyun_common import ApiError, call, ecs, err_str, load_config, load_state, make_client, save_state, vpc
@@ -210,10 +211,18 @@ def ensure_instance(client, region, st, key, zone, itype, image, disk_cat, disk_
     extra = {"SystemDisk.Category": disk_cat, "SystemDisk.Size": disk_size}
     if pl:
         extra["SystemDisk.PerformanceLevel"] = pl
+    # Persist the idempotency token before the API call. If the request times
+    # out after Alibaba Cloud creates the ECS, rerunning reuses the same token
+    # instead of accidentally creating a second billable instance.
+    token = st.get("pending_instance_client_token")
+    if not token:
+        token = f"{NAME}-{uuid.uuid4().hex}"
+        st["pending_instance_client_token"] = token
+        save_state(key, st)
     params = dict(RegionId=region, ZoneId=zone, ImageId=image, InstanceType=itype, SecurityGroupId=sg, VSwitchId=vsw,
                   InstanceName=NAME, HostName=NAME, KeyPairName=keypair, InstanceChargeType="PostPaid",
                   SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Stop", InternetMaxBandwidthOut=0,
-                  Amount=1, ClientToken=f"{NAME}-ecs-{key}-{int(time.time())}", **extra)
+                  Amount=1, ClientToken=token, **extra)
     try:
         r = ecs(client, "RunInstances", **params)
     except ApiError as e:
@@ -226,6 +235,7 @@ def ensure_instance(client, region, st, key, zone, itype, image, disk_cat, disk_
     iid = r["InstanceIdSets"]["InstanceIdSet"][0]
     st.update(instance_id=iid, instance_type=itype, zone=zone, image=image, disk=f"{disk_cat}/{disk_size}GiB/{pl}",
               spot_behavior=params["SpotInterruptionBehavior"])
+    st.pop("pending_instance_client_token", None)
     save_state(key, st)
     log(f"创建实例 {iid}，等待运行...")
     wait(lambda: (instance_info(client, region, iid) or {}).get("Status"), "实例", {"Running"})
