@@ -157,7 +157,7 @@ def stop_charging(client, region, instance_id, dry_run=False, reason="threshold"
     # Never fall back to ordinary StopInstances: it may continue charging compute.
     ecs(
         client, "StopInstances", RegionId=region,
-        InstanceIds=[instance_id], StoppedMode="StopCharging",
+        StoppedMode="StopCharging", **{"InstanceId.1": instance_id},
     )
     final_info = wait_for_status(client, region, instance_id, "Stopped")
     stopped_mode = final_info.get("StoppedMode")
@@ -244,7 +244,7 @@ def start_instance(client, region, instance_id, dry_run=False, acc=None, default
     if dry_run:
         return True
 
-    ecs(client, "StartInstances", RegionId=region, InstanceIds=[instance_id])
+    ecs(client, "StartInstances", RegionId=region, **{"InstanceId.1": instance_id})
     final_info = wait_for_status(client, region, instance_id, "Running")
     eip = final_info.get("EipAddress", {}).get("IpAddress")
     if not eip:

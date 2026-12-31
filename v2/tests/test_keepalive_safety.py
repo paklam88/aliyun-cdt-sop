@@ -14,6 +14,19 @@ class KeepaliveSafetyTests(unittest.TestCase):
             self.assertTrue(keepalive.stop_charging(object(), "cn-hongkong", "i-test"))
         self.assertEqual(calls[0][0], "StopInstances")
         self.assertEqual(calls[0][1]["StoppedMode"], "StopCharging")
+        self.assertEqual(calls[0][1]["InstanceId.1"], "i-test")
+        self.assertNotIn("InstanceIds", calls[0][1])
+
+    def test_start_uses_indexed_rpc_parameter(self):
+        with patch.object(keepalive, "describe_instance", return_value={"Status": "Stopped"}), \
+             patch.object(keepalive, "ecs") as api, \
+             patch.object(keepalive, "wait_for_status", return_value={
+                 "Status": "Running", "EipAddress": {"IpAddress": "203.0.113.8"}
+             }):
+            self.assertTrue(keepalive.start_instance(object(), "cn-hongkong", "i-test"))
+        self.assertEqual(api.call_args.args[1], "StartInstances")
+        self.assertEqual(api.call_args.kwargs["InstanceId.1"], "i-test")
+        self.assertNotIn("InstanceIds", api.call_args.kwargs)
 
     def test_no_fallback_to_ordinary_stop(self):
         info = {"Status": "Running"}
