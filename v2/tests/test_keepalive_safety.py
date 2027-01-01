@@ -4,6 +4,9 @@ from unittest.mock import patch
 from v2 import keepalive
 
 
+FREE = {"AllocationId": "eip-test", "Status": "Available", "IpAddress": "203.0.113.5"}
+
+
 class KeepaliveSafetyTests(unittest.TestCase):
     def test_unknown_usage_requests_stopcharging(self):
         info = {"Status": "Running", "EipAddress": {}}
@@ -45,6 +48,7 @@ class KeepaliveSafetyTests(unittest.TestCase):
 
     def test_recreation_is_dry_run_without_cloud_writes(self):
         state = {
+            "eip_id": "eip-test",
             "zone": "cn-hongkong-b",
             "instance_type": "ecs.test",
             "image": "m-test",
@@ -55,8 +59,9 @@ class KeepaliveSafetyTests(unittest.TestCase):
         }
         acc = {"key": "main"}
         with patch.object(keepalive, "load_state", return_value=state), \
+             patch.object(keepalive, "pinned_eip", return_value=FREE), \
              patch("provision.ensure_instance") as create, \
-             patch("provision.ensure_eip") as bind:
+             patch.object(keepalive, "reuse_pinned_eip") as bind:
             self.assertFalse(keepalive.recreate_missing_instance(
                 acc, object(), "cn-hongkong", dry_run=True
             ))
@@ -65,6 +70,7 @@ class KeepaliveSafetyTests(unittest.TestCase):
 
     def test_opt_in_recreation_reuses_saved_resources_and_rebinds_eip(self):
         state = {
+            "eip_id": "eip-test",
             "zone": "cn-hongkong-b",
             "instance_type": "ecs.test",
             "image": "m-test",
@@ -75,8 +81,9 @@ class KeepaliveSafetyTests(unittest.TestCase):
         }
         acc = {"key": "main"}
         with patch.object(keepalive, "load_state", return_value=state), \
+             patch.object(keepalive, "pinned_eip", return_value=FREE), \
              patch("provision.ensure_instance", return_value="i-new") as create, \
-             patch("provision.ensure_eip", return_value=("eip-test", "203.0.113.5")) as bind:
+             patch.object(keepalive, "reuse_pinned_eip") as bind:
             self.assertTrue(keepalive.recreate_missing_instance(
                 acc, object(), "cn-hongkong", dry_run=False
             ))
@@ -90,15 +97,49 @@ class KeepaliveSafetyTests(unittest.TestCase):
 
     def test_opt_in_retries_missing_eip_binding(self):
         info = {"Status": "Running", "EipAddress": {}}
-        state = {"eip_id": "eip-test"}
+        state = {"eip_id": "eip-test", "instance_id": "i-test"}
         with patch.object(keepalive, "describe_instance", side_effect=[info, info]), \
              patch.object(keepalive, "load_state", return_value=state), \
-             patch("provision.ensure_eip") as bind:
+             patch.object(keepalive, "reuse_pinned_eip") as bind:
             self.assertTrue(keepalive.start_instance(
                 object(), "cn-hongkong", "i-test", acc={"key": "main"},
                 defaults={"auto_recreate_missing": True},
             ))
         bind.assert_called_once()
+
+
+    def test_no_purchase_or_detach_on_bad_state(self):
+        for state, rows in [
+            ({}, []), ({"eip_id": "eip-test"}, []),
+            ({"eip_id": "eip-test"}, [FREE, FREE]),
+            ({"eip_id": "eip-test"}, [dict(FREE, AllocationId="eip-other")]),
+            ({"eip_id": "eip-test"}, [dict(FREE, Status="InUse", InstanceId="i-other")]),
+        ]:
+            result = {"EipAddresses": {"EipAddress": rows}}
+            with patch.object(keepalive, "vpc", return_value=result) as api, patch("provision.ensure_eip") as legacy:
+                with self.assertRaises(RuntimeError):
+                    keepalive.reuse_pinned_eip(None, "cn-hongkong", state, "i-test")
+                legacy.assert_not_called()
+                for call in api.call_args_list:
+                    self.assertEqual(call.args[1], "DescribeEipAddresses")
+
+    def test_repeat_recovery_binds_only_once(self):
+        row = FREE.copy()
+        writes = []
+
+        def rpc(client, action, **kwargs):
+            self.assertEqual(kwargs["AllocationId"], "eip-test")
+            if action == "DescribeEipAddresses":
+                return {"EipAddresses": {"EipAddress": [row]}}
+            writes.append(action)
+            row.update(Status="InUse", InstanceId=kwargs["InstanceId"])
+
+        with patch.object(keepalive, "vpc", side_effect=rpc), patch.object(
+            keepalive, "describe_instance", return_value={"Status": "Running"}
+        ):
+            for _ in range(10):
+                keepalive.reuse_pinned_eip(None, "cn-hongkong", {"eip_id": "eip-test"}, "i-test")
+        self.assertEqual(writes, ["AssociateEipAddress"])
 
 
 if __name__ == "__main__":
