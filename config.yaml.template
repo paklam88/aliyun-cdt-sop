@@ -7,8 +7,10 @@ access_key_secret: ""
 
 # ---- 以下全部可选 ----
 # region_id: cn-hongkong
-# traffic_threshold_gb: 180
+# cdt_api_region_id: cn-hongkong  # international site: ap-southeast-1
+# traffic_threshold_gb: 180  # 可选自定义；不填则内地16GB、非内地180GB；按对应额度封顶
 # check_interval_seconds: 60
+# auto_recreate_missing: false  # true 会在 ECS 不存在时自动重建，可能产生费用
 # instance_type: ecs.e-c4m1.large
 # zone_id: cn-hongkong-d
 

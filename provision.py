@@ -19,6 +19,7 @@ import datetime
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from aliyun_common import ApiError, call, ecs, err_str, load_config, load_state, make_client, save_state, vpc
@@ -134,25 +135,25 @@ def ensure_vpc(client, region, st, key):
     return st["vpc_id"]
 
 
-def ensure_vswitch(client, region, st, key, zone):
-    key = f"vswitch_{zone}"
-    if not st.get(key):
+def ensure_vswitch(client, region, st, account_key, zone):
+    state_key = f"vswitch_{zone}"
+    if not st.get(state_key):
         lst = vpc(client, "DescribeVSwitches", RegionId=region, VpcId=st["vpc_id"], ZoneId=zone)["VSwitches"]["VSwitch"]
         if lst:
-            st[key] = lst[0]["VSwitchId"]
+            st[state_key] = lst[0]["VSwitchId"]
         else:
             used = {v["CidrBlock"] for v in vpc(client, "DescribeVSwitches", RegionId=region, VpcId=st["vpc_id"])["VSwitches"]["VSwitch"]}
-            n = next(n for n in range(1, 250) if f"172.16.{n}.0/24" not in used)
-            st[key] = vpc(client, "CreateVSwitch", RegionId=region, VpcId=st["vpc_id"], ZoneId=zone,
-                          CidrBlock=f"172.16.{n}.0/24", VSwitchName=f"{NAME}-{zone}",
-                          ClientToken=f"{NAME}-vsw-{zone}-{key}")["VSwitchId"]
-            log(f"创建交换机 {st[key]} ({zone})")
-        save_state(key, st)
-    wait(lambda: vpc(client, "DescribeVSwitches", RegionId=region, VSwitchId=st[key])["VSwitches"]["VSwitch"][0]["Status"], "交换机", {"Available"})
-    return st[key]
+            subnet_number = next(n for n in range(1, 250) if f"172.16.{n}.0/24" not in used)
+            st[state_key] = vpc(client, "CreateVSwitch", RegionId=region, VpcId=st["vpc_id"], ZoneId=zone,
+                                CidrBlock=f"172.16.{subnet_number}.0/24", VSwitchName=f"{NAME}-{zone}",
+                                ClientToken=f"{NAME}-vsw-{zone}-{account_key}")["VSwitchId"]
+            log(f"创建交换机 {st[state_key]} ({zone})")
+        save_state(account_key, st)
+    wait(lambda: vpc(client, "DescribeVSwitches", RegionId=region, VSwitchId=st[state_key])["VSwitches"]["VSwitch"][0]["Status"], "交换机", {"Available"})
+    return st[state_key]
 
 
-def ensure_sg(client, region, st, key):
+def ensure_sg(client, region, st, key, ssh_cidr=None):
     if not st.get("sg_id"):
         lst = ecs(client, "DescribeSecurityGroups", RegionId=region, VpcId=st["vpc_id"], SecurityGroupName=NAME)["SecurityGroups"]["SecurityGroup"]
         if lst:
@@ -162,10 +163,15 @@ def ensure_sg(client, region, st, key):
                               Description="cdt keepalive box", ClientToken=f"{NAME}-sg-{key}")["SecurityGroupId"]
             log(f"创建安全组 {st['sg_id']}")
         save_state(key, st)
-    for proto, port in (("tcp", "22/22"), ("icmp", "-1/-1")):
+
+    # No inbound rules are added by default. Only open SSH when an explicit
+    # restricted management CIDR is supplied; never create 0.0.0.0/0 access.
+    if ssh_cidr:
+        if "/" not in ssh_cidr or ssh_cidr == "0.0.0.0/0":
+            sys.exit("--ssh-cidr must be a restricted management CIDR, never 0.0.0.0/0")
         try:
-            ecs(client, "AuthorizeSecurityGroup", RegionId=region, SecurityGroupId=st["sg_id"], IpProtocol=proto,
-                PortRange=port, SourceCidrIp="0.0.0.0/0", Policy="accept", Priority=1)
+            ecs(client, "AuthorizeSecurityGroup", RegionId=region, SecurityGroupId=st["sg_id"], IpProtocol="tcp",
+                PortRange="22/22", SourceCidrIp=ssh_cidr, Policy="accept", Priority=1)
         except ApiError as e:
             if "Duplicate" not in err_str(e):
                 raise
@@ -205,22 +211,31 @@ def ensure_instance(client, region, st, key, zone, itype, image, disk_cat, disk_
     extra = {"SystemDisk.Category": disk_cat, "SystemDisk.Size": disk_size}
     if pl:
         extra["SystemDisk.PerformanceLevel"] = pl
+    # Persist the idempotency token before the API call. If the request times
+    # out after Alibaba Cloud creates the ECS, rerunning reuses the same token
+    # instead of accidentally creating a second billable instance.
+    token = st.get("pending_instance_client_token")
+    if not token:
+        token = f"{NAME}-{uuid.uuid4().hex}"
+        st["pending_instance_client_token"] = token
+        save_state(key, st)
     params = dict(RegionId=region, ZoneId=zone, ImageId=image, InstanceType=itype, SecurityGroupId=sg, VSwitchId=vsw,
                   InstanceName=NAME, HostName=NAME, KeyPairName=keypair, InstanceChargeType="PostPaid",
                   SpotStrategy="SpotAsPriceGo", SpotInterruptionBehavior="Stop", InternetMaxBandwidthOut=0,
-                  Amount=1, ClientToken=f"{NAME}-ecs-{key}-{int(time.time())}", **extra)
+                  Amount=1, ClientToken=token, **extra)
     try:
         r = ecs(client, "RunInstances", **params)
     except ApiError as e:
         if "SpotInterruptionBehavior" in err_str(e):
-            log(f"该规格不支持被抢占后停机保留，改为释放模式: {err_str(e)}")
-            params["SpotInterruptionBehavior"] = "Terminate"
-            r = ecs(client, "RunInstances", **params)
-        else:
-            raise
+            raise RuntimeError(
+                "该规格不支持 SpotInterruptionBehavior=Stop。V2 禁止静默降级到 Terminate，"
+                "请更换支持停机保留的实例规格后重试。"
+            ) from e
+        raise
     iid = r["InstanceIdSets"]["InstanceIdSet"][0]
     st.update(instance_id=iid, instance_type=itype, zone=zone, image=image, disk=f"{disk_cat}/{disk_size}GiB/{pl}",
               spot_behavior=params["SpotInterruptionBehavior"])
+    st.pop("pending_instance_client_token", None)
     save_state(key, st)
     log(f"创建实例 {iid}，等待运行...")
     wait(lambda: (instance_info(client, region, iid) or {}).get("Status"), "实例", {"Running"})
@@ -245,8 +260,16 @@ def ensure_eip(client, region, st, key, iid):
     wait(lambda: eip()["Status"], "EIP", {"Available", "InUse"})
     e = eip()
     if e.get("InstanceId") != iid:
-        if e.get("InstanceId"):
-            sys.exit(f"EIP 已绑定到别的实例 {e['InstanceId']}")
+        old_instance_id = e.get("InstanceId")
+        if old_instance_id:
+            # Only detach automatically when the old ECS is confirmed absent.
+            # If it still exists (or cannot be queried), do not steal its EIP.
+            old_instance = instance_info(client, region, old_instance_id)
+            if old_instance is not None:
+                sys.exit(f"EIP 仍绑定到存在的旧实例 {old_instance_id}，拒绝自动解绑")
+            vpc(client, "UnassociateEipAddress", RegionId=region, AllocationId=st["eip_id"])
+            log(f"EIP 已从不存在的旧实例 {old_instance_id} 解绑")
+            wait(lambda: eip()["Status"], "EIP 解绑", {"Available"})
         vpc(client, "AssociateEipAddress", RegionId=region, AllocationId=st["eip_id"], InstanceId=iid, InstanceType="EcsInstance")
         log(f"EIP {st['eip_ip']} 绑定到 {iid}")
         wait(lambda: eip()["Status"], "EIP 绑定", {"InUse"})
@@ -280,15 +303,20 @@ def ensure_cbwp(client, region, st, key, eip_id, bw, charge):
 
 
 # ---------- 主流程 ----------
-def preflight(client, region, quiet=False):
+def preflight(client, region, quiet=False, include_cbwp=False):
     checks = {
         "ecs:DescribeInstances": lambda: ecs(client, "DescribeInstances", RegionId=region, PageSize=1),
         "vpc:CreateVpc(DryRun)": lambda: vpc(client, "CreateVpc", RegionId=region, CidrBlock=VPC_CIDR, DryRun="true"),
         "vpc:AllocateEipAddress(DryRun)": lambda: vpc(client, "AllocateEipAddress", RegionId=region, InternetChargeType="PayByTraffic", Bandwidth=200, DryRun="true"),
-        "vpc:CreateCommonBandwidthPackage(DryRun)": lambda: vpc(client, "CreateCommonBandwidthPackage", RegionId=region, Bandwidth=1000, InternetChargeType="PayByDominantTraffic", DryRun="true"),
         "cdt:GetCdtServiceStatus": lambda: call(client, "cdt.aliyuncs.com", "2021-08-13", "GetCdtServiceStatus"),
         "cdt:ListCdtInternetTraffic": lambda: call(client, "cdt.aliyuncs.com", "2021-08-13", "ListCdtInternetTraffic"),
     }
+    if include_cbwp:
+        checks["vpc:CreateCommonBandwidthPackage(DryRun)"] = lambda: vpc(
+            client, "CreateCommonBandwidthPackage", RegionId=region,
+            Bandwidth=1000, InternetChargeType="PayByDominantTraffic", DryRun="true",
+        )
+
     missing = []
     for name, fn in checks.items():
         try:
@@ -329,7 +357,8 @@ def main():
     ap.add_argument("--ssh-key", default="~/.ssh/id_rsa.pub", help="导入的 SSH 公钥")
     ap.add_argument("--cbwp-bandwidth", type=int, default=2000, help="共享带宽峰值 Mbps")
     ap.add_argument("--cbwp-charge", default="PayByDominantTraffic", help="共享带宽计费方式（帖子用按主流量）")
-    ap.add_argument("--no-cbwp", action="store_true", help="不建共享带宽，只用 EIP 自身 200Mbps")
+    ap.add_argument("--with-cbwp", action="store_true", help="显式创建共享带宽包（会产生额外费用，请先核价）")
+    ap.add_argument("--ssh-cidr", default=None, help="允许 SSH 入站的管理端 CIDR；默认不开放 SSH")
     args = ap.parse_args()
 
     defaults, accounts = load_config()
@@ -351,7 +380,7 @@ def main():
                 print(f"按名称找到已有实例 {found['InstanceId']}，复用")
 
         print("权限预检:")
-        missing = preflight(client, region)
+        missing = preflight(client, region, include_cbwp=args.with_cbwp)
         eip_ok = not any(m.startswith("vpc:AllocateEipAddress") for m in missing)
 
         image, image_desc, disk_cat, disk_size, pl = resolve_image(client, region, st, args.image)
@@ -373,7 +402,7 @@ def main():
         ensure_cdt(client)
         ensure_vpc(client, region, st, key)
         vsw = ensure_vswitch(client, region, st, key, zone)
-        sg = ensure_sg(client, region, st, key)
+        sg = ensure_sg(client, region, st, key, args.ssh_cidr)
         keypair = ensure_keypair(client, region, st, key, args.ssh_key)
         iid = ensure_instance(client, region, st, key, zone, itype, image, disk_cat, disk_size, pl, vsw, sg, keypair)
         info = instance_info(client, region, iid) or {}
@@ -384,7 +413,7 @@ def main():
             print("EIP/共享带宽权限缺失，这一步先跳过；补权限后重跑 provision.py 即可补齐。")
             continue
         eip_id, eip_ip = ensure_eip(client, region, st, key, iid)
-        if not args.no_cbwp:
+        if args.with_cbwp:
             ensure_cbwp(client, region, st, key, eip_id, args.cbwp_bandwidth, args.cbwp_charge)
         print(f"完成: 公网 IP {eip_ip}  登录: ssh alpine@{eip_ip} 或 ssh root@{eip_ip}（看镜像）  状态文件 state/{key}.json")
 

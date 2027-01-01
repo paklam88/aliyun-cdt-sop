@@ -1,58 +1,28 @@
-# 阿里云 CDT 保活
+# 阿里云 CDT 保活 SOP
 
-香港抢占式实例 + 1GiB 系统盘 + CDT 每月 200G 免费公网流量 + 按流量自动启停，整机约 4.8 元/月。
-思路来自 https://bbs.biliup.rs/t/topic/46 ，建机和保活全部脚本化，人只做下面几步。
+本仓库原始方案来自 cuber/aliyun-cdt-sop。V2 修复与安全加固在独立目录中维护，不覆盖原始版本。
 
-建成后的实例长这样：按量抢占式，2 核 512MiB，ESSD 1GiB 系统盘，200Mbps 按流量公网，香港地域。
+## V2（建议新部署先阅读）
 
-![建成后的 ECS 实例详情：按量抢占式、ecs.e-c4m1.large、ESSD 1GiB、200Mbps 按使用流量](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/00-instance-running.png)
+- [V2 说明与安全限制](v2/README.md)
+- [V2 CDT 流量解析](v2/cdt_usage.py)
+- [V2 保活控制器](v2/keepalive.py)
+- [V2 单元测试](v2/tests/)
 
-## 你要做的事（都在阿里云控制台）
+V2 主要改进：按 BusinessRegionId 分开计算内地 20GB 与非内地 200GB 免费额度；默认停机阈值为内地 16GB、非内地 180GB（非内地预留20GB；140/160/170GB分级日志预警），支持自定义且不超过对应额度；CDT API 数据异常时 fail-closed；连续三次有效读取后才恢复；停机只请求 StopCharging 并验证 StoppedMode；避免重叠执行；建机默认不开放公网 SSH、不创建共享带宽包、不静默降级抢占中断策略。
 
-1. **RAM 子用户和 AK/SK**：RAM 控制台 → 身份管理 → 用户 → 创建用户。
+## 原始 SOP
 
-    ![RAM 用户列表，点创建用户](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/01-ram-create-user.png)
+原始安装步骤、RAM 角色、镜像导入及费用说明仍保留在 [原始执行手册](AGENTS.md) 和 docs/。注意：V2 分支的 provision.py 默认 SSH 入站关闭。如需 SSH，必须传入受限管理 IP，例如 --ssh-cidr 203.0.113.10/32。共享带宽包只有显式传入 --with-cbwp 才会创建。
 
-    填登录名，访问配置只勾"使用永久 AccessKey 访问"，再勾"我确认必须创建 AccessKey"，确定后立刻保存 AccessKey ID 和 Secret，Secret 只显示这一次。
+## V2 测试
 
-    ![创建用户表单，勾选使用永久 AccessKey 访问和确认创建 AccessKey](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/02-ram-user-accesskey.png)
-2. **给这个子用户授权**（也就是给这对 AK 授权）：RAM → 用户 → 该用户 → 权限管理 → 新增授权，挂 6 个系统策略：AliyunECSFullAccess、AliyunOSSFullAccess、AliyunCDTFullAccess、AliyunVPCFullAccess、AliyunEIPFullAccess、AliyunCommonBandwidthPackageFullAccess（最后一个只在要建共享带宽时需要）。挂完应该是这样：
+    python -m pip install -r requirements.txt
+    python -m unittest discover -s v2/tests -v
+    python -m py_compile *.py v2/*.py
 
-    ![用户权限管理页，列出 OSS、ECS、CDT、VPC、EIP、共享带宽 6 个 FullAccess 系统策略](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/03-ram-user-policies.png)
-3. **开通 OSS 服务**：打开 oss.console.aliyun.com，没开通会看到下面这个页面，点"立即开通"（开通本身不收费）。
+测试不会创建、修改或释放阿里云资源。
 
-    ![OSS 控制台提示尚未开通，点立即开通](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/04-oss-activate.png)
-4. **授权镜像导入**：这一步和第 2 步无关。导入镜像是 ECS 这个服务去读你的 OSS bucket，用的不是你的 AK，而是扮演你账号里的一个角色，所以给 AK 再多权限也没用（实测：AK 已挂 AliyunOSSFullAccess 仍报 NoSetRoletoECSServiceAcount）。角色名固定是 **AliyunECSImageImportDefaultRole**。手动建：RAM → 身份管理 → 角色 → 创建角色 → 阿里云服务 → 普通服务角色 → 受信服务选"云服务器"，角色名称填 AliyunECSImageImportDefaultRole。
+## 重要限制
 
-    建好后逐项核对。角色列表里要有它，类型是普通角色：
-
-    ![RAM 角色列表中的 AliyunECSImageImportDefaultRole](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/05-ram-role-list.png)
-
-    点进角色 → 权限管理，必须挂着系统策略 **AliyunECSImageImportRolePolicy**，没有就用"精确授权"搜这个名字挂上。这是最容易漏的一步，漏了导入镜像报 `NoSetRoletoECSServiceAcount`：
-
-    ![角色权限管理页，通过精确授权挂上 AliyunECSImageImportRolePolicy](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/06-ram-role-policy.png)
-
-    角色 → 信任策略，Service 必须是 ecs.aliyuncs.com：
-
-    ![角色信任策略页，Principal Service 为 ecs.aliyuncs.com](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/docs/07-ram-role-trust.png)
-
-5. **充值**：账户可用余额不低于 100 元，这是按量付费的门槛。
-
-
-## 然后填配置
-
-```bash
-cp config.yaml.template config.yaml && chmod 600 config.yaml
-```
-
-用编辑器打开 config.yaml，把第 1 步的 AK/SK 填进 access_key_id 和 access_key_secret，保存。地域默认香港，其余参数都有默认值。`config.yaml` 已在 .gitignore 里，不要贴到聊天或提交。
-
-剩下的交给 AI，它会读 [`AGENTS.md`](https://github.com/cuber/aliyun-cdt-sop/blob/master/AGENTS.md) 按步骤执行。建完后它会问你两件事：保活脚本放哪台常开机器（可以让它帮你装进 crontab，也可以自己装，命令它会给），以及是否把第 2 步的权限收窄到 [`ram-policy.json`](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/ram-policy.json)（这一步要你在 RAM 控制台做，它会列出要解除的策略）。
-
-## 文件
-
-- [`AGENTS.md`](https://github.com/cuber/aliyun-cdt-sop/blob/master/AGENTS.md)：给 AI 的执行手册（[`CLAUDE.md`](https://github.com/cuber/aliyun-cdt-sop/blob/master/CLAUDE.md) 引用它），剩下的事交给它
-- [`docs/errors.md`](https://github.com/cuber/aliyun-cdt-sop/blob/master/docs/errors.md)：报错对照；[`docs/decisions.md`](https://github.com/cuber/aliyun-cdt-sop/blob/master/docs/decisions.md)：为什么这样设计
-- [`config.yaml.template`](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/config.yaml.template)：配置模板
-- [`ram-policy-setup.json`](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/ram-policy-setup.json)：第 2 步的最小化自定义策略（可选）；[`ram-role-trust-ecs.json`](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/ram-role-trust-ecs.json)：第 4 步角色的信任策略，手动建角色时可直接粘贴；[`ram-policy.json`](https://raw.githubusercontent.com/cuber/aliyun-cdt-sop/master/ram-policy.json)：保活阶段的最小权限
-- `*.py`：脚本，用途见 AGENTS.md 仓库结构表
+CDT 只提供用量统计和账单，不是网络限速器。API 数据有统计延迟，流量突发仍可能越过阈值。不要将自动停机视为硬性流量封顶。使用前请阅读 [V2 限制](v2/README.md#cdt-accounting-model-and-limitations)。

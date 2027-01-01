@@ -1,6 +1,6 @@
 # AGENTS.md — 阿里云 CDT 保活（AI 执行手册）
 
-目标：在阿里云香港维持一台抢占式实例（2 核 0.5G，1GiB 系统盘，约 4.8 元/月），公网走 CDT 每月 200G 免费流量；流量到 180G 自动停机，次月 1 号自动开机。
+目标：在阿里云香港维持一台抢占式实例（2 核 0.5G，1GiB 系统盘），公网走 CDT 非内地每月 200GB 免费额度；V2 默认在 180 decimal GB 停机，内地额度池默认在 16 decimal GB 停机。CDT 统计存在延迟，不是硬限速。
 人类只做控制台里的授权、开通和充值（README.md 的 5 步）；其余全部由你用本仓库脚本完成，用户不敲命令。
 设计取舍见 `docs/decisions.md`，报错对照见 `docs/errors.md`。
 
@@ -30,17 +30,21 @@
 | `oss_bridge.py` | 本机上行慢时用临时实例中转镜像到 OSS，预签名 URL，AK 不落地 |
 | `provision.py` | 建 VPC/交换机/安全组/密钥对/实例/EIP；`--plan` 只看不建 |
 | `check_boot.py` | 拉实例串口输出和截图 |
-| `keepalive.py` | 按 CDT 流量启停实例；`--dry-run` / `--loop` |
+| `keepalive.py` | 原始版保活脚本（仅兼容旧流程，不建议新部署） |
+| `v2/keepalive.py` | V2 fail-closed 保活；按 BusinessRegionId 分内地/非内地额度；`--dry-run` / `--loop` |
+| `v2/status.py` | V2 只读状态：额度池、实例状态、停机模式和 EIP 绑定 |
 | `ram-policy-setup.json` | 建机阶段最小化自定义策略（可选，系统策略够用） |
-| `ram-policy.json` | 保活阶段最小权限 |
+| `ram-policy.json` | 普通保活最小权限 |
+| `ram-policy-recovery.json` | 可选自动重建/重新绑定 EIP 的额外权限，仅在明确启用时使用 |
 | `ram-role-trust-ecs.json` | 镜像导入角色的信任策略 |
+| `v2/cdt_usage.py` / `v2/tests/` | V2 流量口径与单元测试 |
 | `state/<name>.json` | 已建资源 ID，不含密钥，不提交 |
 
 ## 执行流程
 
 所有命令在仓库根目录执行，Python 用 `.venv/bin/python`。
 
-接手先跑一条：`.venv/bin/python status.py`（有 venv 和 config 之后）。它会逐账号给出凭证、缺的权限、镜像状态、实例状态、CDT 用量，最后一行"下一步"直接对应下表的步骤号；`--json` 得到同样内容的机器可读版。下表是每步的细节和失败处理。
+接手先跑一条：`.venv/bin/python v2/status.py`（有 venv 和 config 之后）。它会逐账号给出凭证、缺的权限、镜像状态、实例状态、CDT 用量，最后一行"下一步"直接对应下表的步骤号；`--json` 得到同样内容的机器可读版。下表是每步的细节和失败处理。
 
 | # | 检查 | 命令 | 成功标志 | 不满足时 |
 | --- | --- | --- | --- | --- |
@@ -49,9 +53,9 @@
 | 2 | 凭证有效 | `.venv/bin/python check_config.py` | 输出 `全部通过`；"还没有实例"是提示不是错误 | 按失败行查 `docs/errors.md` |
 | 3 | 权限齐全 | `.venv/bin/python provision.py --plan` | 没有 `MISS` 行；`CreateCommonBandwidthPackage` 的 `RISK_CONTROL_REJECTION` 可忽略 | 把 MISS 对应的策略名列给用户（README 第 2 步），加好后重跑 |
 | 4 | 镜像就绪 | `.venv/bin/python import_image.py --status` | `alpine-cloud … Available` | 执行下面"导入镜像" |
-| 5 | 建机 | `.venv/bin/python provision.py --image alpine-cloud --no-cbwp` | 最后一行 `完成: 公网 IP …` | 报错查 `docs/errors.md`，修后重跑同一命令 |
+| 5 | 建机 | `.venv/bin/python provision.py --image alpine-cloud`（如需 SSH，追加 `--ssh-cidr <管理机公网IP>/32`） | 最后一行 `完成: 公网 IP …` | 报错查 `docs/errors.md`，修后重跑同一命令 |
 | 6 | 实例可用 | 见"验证" | 四项都通过 | 查 `docs/errors.md` |
-| 7 | 保活逻辑 | `.venv/bin/python keepalive.py --dry-run` | 输出 `期望 Running` 且实际 Running | 查 CDT 权限 |
+| 7 | 保活逻辑 | `.venv/bin/python v2/keepalive.py --dry-run` | 正确显示内地/非内地额度池、阈值和实例决策，无 API 错误 | 查 CDT 权限与 `cdt_api_region_id` |
 | 8 | 保活部署 | 见"保活部署" | crontab 已加且日志正常 | 建完后主动问用户放哪台机器、由你装还是用户自己装 |
 
 ### 导入镜像（第 4 步不满足时）
@@ -82,10 +86,10 @@ EIP 从第 5 步输出或 `state/<name>.json` 的 `eip_ip` 取，不要写进回
 
 ### 保活部署（第 8 步）
 
-保活必须跑在被保活实例以外的常开机器上。第 5 到 7 步完成后，主动问用户两件事，不要等用户想起来：
+V2 保活必须跑在被保活实例以外的常开机器上。第 5 到 7 步完成后，主动问用户两件事，不要等用户想起来：
 
 1. **保活放哪台常开机器，由你装还是用户自己装。** 两条路径都可以：
-    - 你代装（那台机器能 SSH 到时）：`ssh` 过去 `git clone` 本仓库，用 `scp` 把 `config.yaml` 传过去（不要经过聊天），重建 venv（第 0 步），跑 `keepalive.py --dry-run` 确认能读 CDT 流量和实例状态，然后追加 crontab：
+    - 你代装（那台机器能 SSH 到时）：`ssh` 过去 `git clone` 本仓库，用 `scp` 把 `config.yaml` 传过去（不要经过聊天），重建 venv（第 0 步），跑 `v2/keepalive.py --dry-run` 确认能读 CDT 流量和实例状态，然后追加 crontab：
       `(crontab -l 2>/dev/null; echo "* * * * * cd <仓库目录> && .venv/bin/python keepalive.py >> keepalive.log 2>&1") | crontab -`
       装完 `tail keepalive.log` 看到一行 `期望 Running` 即完成。
     - 用户自己装：把上面的 clone、scp、venv、dry-run、crontab 五条命令整理成可直接粘贴的清单给用户，告诉他看到日志里 `期望 Running` 就说明跑起来了。
