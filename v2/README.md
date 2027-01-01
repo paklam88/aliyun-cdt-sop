@@ -27,11 +27,14 @@ statistics are billing telemetry, not a network traffic shaper.
 - Uses a process lock to prevent overlapping cron/loop runs.
 - Missing/released ECS is not recreated by default. Set auto_recreate_missing: true
   only if you explicitly want the controller to create a replacement when CDT
-  usage is valid and below threshold. This can create billable ECS/EIP resources.
-- During opt-in recreation, the controller reuses saved image/disk/VPC/subnet/SG
-  settings, persists the RunInstances idempotency token, and re-associates the
-  existing EIP only after confirming the old ECS no longer exists. It refuses
-  to detach an EIP from an existing old instance.
+  usage is valid and below threshold. This can create a billable ECS.
+- V2 keepalive never allocates, detaches or releases an EIP. Automatic recovery
+  requires one account and a single state-managed instance. It uses only the
+  saved eip_id. A missing, released or busy address blocks ECS recreation.
+  Verify the remaining allocation in state before enabling recovery. If no EIP
+  remains, automatic recovery will not purchase one.
+- Manual provision.py can still allocate an EIP. Keep it out of cron and timers.
+  Restart any long-running V2 loop after updating code.
 - Provisioning defaults no longer open SSH/ICMP to the Internet, no longer
   create a shared bandwidth package unless explicitly requested, and no longer
   silently fall back from SpotInterruptionBehavior=Stop to Terminate.
