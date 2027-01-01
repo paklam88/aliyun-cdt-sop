@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from aliyun_common import (  # noqa: E402
-    STATE_DIR, call, ecs, load_config, load_state, make_client, save_state,
+    STATE_DIR, call, ecs, load_config, load_state, make_client, save_state, vpc,
 )
 from v2.cdt_usage import (  # noqa: E402
     TrafficDataError, scope_for_region, safe_threshold,
@@ -172,6 +172,39 @@ def stop_charging(client, region, instance_id, dry_run=False, reason="threshold"
     return False
 
 
+def pinned_eip(client, region, state):
+    allocation = state.get("eip_id")
+    if not isinstance(allocation, str) or not allocation.startswith("eip-") or "," in allocation:
+        raise RuntimeError("one saved eip_id required; automatic allocation disabled")
+    result = vpc(client, "DescribeEipAddresses", RegionId=region, AllocationId=allocation)
+    rows = result["EipAddresses"]["EipAddress"]
+    if len(rows) != 1 or rows[0].get("AllocationId") != allocation:
+        raise RuntimeError("saved EIP missing or ambiguous; refusing replacement")
+    row = rows[0]
+    if not row.get("IpAddress") or state.get("eip_ip") not in (None, "", row["IpAddress"]):
+        raise RuntimeError("saved EIP address mismatch")
+    return row
+
+
+def reuse_pinned_eip(client, region, state, iid):
+    row = pinned_eip(client, region, state)
+    if row.get("Status") == "InUse" and row.get("InstanceId") == iid:
+        return
+    if row.get("Status") != "Available" or row.get("InstanceId"):
+        raise RuntimeError("pinned EIP unavailable; will not detach or replace it")
+    info = describe_instance(client, region, iid)
+    if not info or (info.get("EipAddress") or {}).get("IpAddress"):
+        raise RuntimeError("target ECS missing or already has an EIP")
+    vpc(client, "AssociateEipAddress", RegionId=region, AllocationId=row["AllocationId"],
+        InstanceId=iid, InstanceType="EcsInstance")
+    for _ in range(12):
+        row = pinned_eip(client, region, state)
+        if row.get("Status") == "InUse" and row.get("InstanceId") == iid:
+            return
+        time.sleep(POLL_SECONDS)
+    raise RuntimeError("pinned EIP association not confirmed")
+
+
 def recreate_missing_instance(acc, client, region, dry_run=False):
     if acc.get("instances"):
         raise RuntimeError(
@@ -184,6 +217,9 @@ def recreate_missing_instance(acc, client, region, dry_run=False):
     if missing:
         raise RuntimeError("cannot recreate ECS; state is missing: " + ", ".join(missing))
 
+    row = pinned_eip(client, region, state)
+    if row.get("Status") != "Available" or row.get("InstanceId"):
+        raise RuntimeError("pinned EIP unavailable; skipping ECS creation")
     zone = state["zone"]
     vswitch = state.get(f"vswitch_{zone}")
     if not vswitch:
@@ -208,8 +244,8 @@ def recreate_missing_instance(acc, client, region, dry_run=False):
         state["image"], disk_category, disk_size, performance_level,
         vswitch, state["sg_id"], state["keypair"],
     )
-    eip_id, eip_ip = P.ensure_eip(client, region, state, account_key, new_id)
-    LOG.warning("recreated ECS %s and verified EIP association %s (%s)", new_id, eip_ip, eip_id)
+    reuse_pinned_eip(client, region, state, new_id)
+    LOG.warning("recreated ECS %s and verified pinned EIP", new_id)
     return True
 
 
@@ -218,9 +254,8 @@ def start_instance(client, region, instance_id, dry_run=False, acc=None, default
     if info and defaults and defaults.get("auto_recreate_missing") and acc and not dry_run:
         eip_ip = info.get("EipAddress", {}).get("IpAddress")
         state = load_state(acc)
-        if state.get("eip_id") and not eip_ip:
-            import provision as P
-            P.ensure_eip(client, region, state, acc["key"], instance_id)
+        if not eip_ip and not acc.get("instances") and state.get("instance_id") == instance_id:
+            reuse_pinned_eip(client, region, state, instance_id)
             info = describe_instance(client, region, instance_id) or info
     if not info:
         if defaults and defaults.get("auto_recreate_missing") and acc:
@@ -369,6 +404,9 @@ def run_once(dry_run=False):
         return
     try:
         defaults, accounts = load_config()
+        if len(accounts) != 1 and defaults.get("auto_recreate_missing"):
+            LOG.error("multiple accounts: disabling automatic ECS/EIP recovery")
+            defaults = dict(defaults, auto_recreate_missing=False)
         for key, acc in accounts.items():
             try:
                 process_account(key, acc, defaults, dry_run=dry_run)
